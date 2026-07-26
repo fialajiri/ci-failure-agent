@@ -21,8 +21,9 @@ Durable decisions that apply across all phases (resolved via discussion before d
   - `demo-repo/` — separate top-level package (its own `package.json`, Vitest config, GH Actions workflow); it is CI *data source*, not part of the layered app
   - `eval/` — top-level folder for the labeled ground-truth dataset and scoring script; a project artifact, not application code
 - **Key data models**:
-  - `FailureRecord`: test name, error type, normalized stack trace, raw log reference, timestamp, shard, commit SHA, run id, category label (nullable until classified), confidence, embedding
-  - `TriageDecision`: run id, category, confidence, similar failure ids referenced, action taken (rerun / comment / flagged / none), timestamp
+  - `FailureRecord`: test name, error type, normalized stack trace, raw log reference, timestamp, shard, commit SHA, run id, category label (nullable until classified), confidence, reasoning, embedding — classification (Phase 2) is persisted directly on this record via `FailureRepository.saveClassification`, since the columns already exist on it; no separate table was needed for that alone
+  - `TriageDecision`: introduced in Phase 4 once there's something beyond classification to track — similar failure ids referenced (Phase 3) and action taken (rerun / comment / flagged / none, Phase 4). Keyed by `failureRecordId`, not `runId`, since a single run can contain multiple independently-classified failures
+  - `TestOutcome` (introduced Phase 3): test name, run id, passed (boolean), commit SHA, timestamp — recorded for every test in a run, not just failures. This is what makes a same-test pass/fail history query possible; `FailureRecord` alone (failures only) can't answer "did this test flip on the same code?"
   - `AgentRunLog` (observability): run id, tokens used, latency, tool calls made, final decision, timestamp
 
 ---
@@ -56,27 +57,36 @@ Add a Log Parser step that extracts structured signal (error type, normalized st
 
 ### Acceptance criteria
 
-- [ ] Parser produces a normalized error type + stack trace for each of the three seeded failure categories
-- [ ] Classifier returns a category and confidence score for a real ingested failure
-- [ ] `triage <run-id>` output includes the classification, not just the raw record
-- [ ] Classifications are persisted (`TriageDecision`) rather than only printed
+- [x] Parser produces a normalized error type + stack trace for each of the three seeded failure categories
+- [x] Classifier returns a category and confidence score for a real ingested failure
+- [x] `triage <run-id>` output includes the classification, not just the raw record
+- [x] Classifications are persisted (`TriageDecision`) rather than only printed
 
 ---
 
-## Phase 3: Grounded retrieval (RAG)
+## Phase 3: Grounded retrieval (RAG + real flakiness signal)
 
-**Covers**: historical backfill, embeddings, cosine-similarity retrieval, Retrieval node in the graph.
+**Covers**: historical backfill (passes *and* failures), embeddings, cosine-similarity retrieval, same-test pass/fail history, Retrieval step ahead of the Classifier.
 
 ### What to build
 
-Backfill a batch of historical runs so there is a meaningful pool to retrieve against. Generate and store an embedding of each record's error signature (error type + normalized stack trace, not the full raw log). Implement top-k cosine-similarity lookup in-process. Insert a Retrieval node ahead of the Classifier node in the graph so classification is grounded in similar past failures. `triage <run-id>` output now includes the similar past failures alongside the (now better-grounded) classification.
+> **Why this phase looks different from the original plan**: while validating Phase 2, we found the classifier was leaning on test names that spelled out their own category ("flaky network retry", "regression guard"). Stripping that wording helped, but surfaced the real issue underneath it — a *single* failure's error signature is genuinely insufficient to tell flaky from regression. Both look identical in isolation. The actual distinguishing signal is history: does this exact test flip between pass and fail across recent runs on the same code (flaky), or did it reliably pass until this commit and now reliably fails (regression)? That requires knowing about passing runs too, which Phases 1–2 never recorded.
+
+Backfill a batch of historical runs. Critically, ingestion now records a lightweight `TestOutcome` (test name, run id, passed, commit SHA, timestamp) for **every** test in a run's JUnit report, not only the failing ones — this is the data a flakiness judgment actually depends on. Generate and store an embedding of each failure's error signature (error type + normalized stack trace, not the full raw log) as before. Implement two retrieval paths ahead of the Classifier:
+
+- **Error-signature similarity** — top-k cosine-similarity lookup over embeddings, answering "have we seen an error like this before, and what was it?"
+- **Same-test history** — this test's pass/fail sequence across its last N runs, answering "does this specific test flip on the same code?" — the legitimate flakiness signal, independent of wording
+
+`triage <run-id>` output now includes both retrieval results alongside the grounded classification, and the classifier prompt is updated to reason from this test's own history rather than the error signature alone.
 
 ### Acceptance criteria
 
-- [ ] A backfilled batch of historical runs exists in SQLite with embeddings populated
-- [ ] `retrieveSimilarFailures` returns a ranked top-k list for a given failure, callable standalone
-- [ ] The orchestration graph calls Retrieval before Classification, and the classifier's reasoning/output reflects the retrieved context
-- [ ] `triage <run-id>` prints both similar past failures and the grounded classification
+- [ ] Ingestion records a `TestOutcome` (pass or fail) for every test in a run, not only failing tests
+- [ ] A backfilled batch of historical runs exists in SQLite with embeddings populated for failures and outcomes recorded for all tests
+- [ ] `retrieveSimilarFailures` returns a ranked top-k list of similar past failures by error-signature embedding, callable standalone
+- [ ] A same-test history lookup returns this test's pass/fail sequence across its last N runs, callable standalone
+- [ ] The orchestration graph calls both retrieval paths before Classification, and the classifier's reasoning demonstrably uses same-test history (not wording) to distinguish flaky from regression
+- [ ] `triage <run-id>` prints similar past failures, this test's recent pass/fail history, and the grounded classification
 
 ---
 

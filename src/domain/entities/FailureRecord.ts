@@ -13,10 +13,17 @@ export type FailureRecord = {
   timestamp: string;
   category: FailureCategory | null;
   confidence: number | null;
+  reasoning: string | null;
   embedding: number[] | null;
 };
 
 export type NewFailureRecord = Omit<
   FailureRecord,
-  "id" | "category" | "confidence" | "embedding"
+  "id" | "category" | "confidence" | "reasoning" | "embedding"
 >;
+
+export type Classification = {
+  category: FailureCategory;
+  confidence: number;
+  reasoning: string;
+};

@@ -4,6 +4,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { FailureRepository } from "../../domain/ports/FailureRepository.js";
 import type {
+  Classification,
   FailureRecord,
   FailureCategory,
   NewFailureRecord,
@@ -22,6 +23,7 @@ type FailureRow = {
   timestamp: string;
   category: string | null;
   confidence: number | null;
+  reasoning: string | null;
   embedding: string | null;
 };
 
@@ -45,6 +47,7 @@ export class SqliteFailureRepository implements FailureRepository {
         timestamp TEXT NOT NULL,
         category TEXT,
         confidence REAL,
+        reasoning TEXT,
         embedding TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_failure_records_run_id ON failure_records(run_id);
@@ -72,7 +75,14 @@ export class SqliteFailureRepository implements FailureRepository {
         record.timestamp,
       );
 
-    return { ...record, id, category: null, confidence: null, embedding: null };
+    return {
+      ...record,
+      id,
+      category: null,
+      confidence: null,
+      reasoning: null,
+      embedding: null,
+    };
   }
 
   async findByRunId(runId: string): Promise<FailureRecord[]> {
@@ -81,6 +91,27 @@ export class SqliteFailureRepository implements FailureRepository {
       .all(runId) as FailureRow[];
 
     return rows.map(toFailureRecord);
+  }
+
+  async saveClassification(
+    id: string,
+    classification: Classification,
+  ): Promise<FailureRecord> {
+    this.db
+      .prepare(
+        `UPDATE failure_records SET category = ?, confidence = ?, reasoning = ? WHERE id = ?`,
+      )
+      .run(classification.category, classification.confidence, classification.reasoning, id);
+
+    const row = this.db.prepare(`SELECT * FROM failure_records WHERE id = ?`).get(id) as
+      | FailureRow
+      | undefined;
+
+    if (!row) {
+      throw new Error(`No failure record found with id ${id}`);
+    }
+
+    return toFailureRecord(row);
   }
 }
 
@@ -98,6 +129,7 @@ function toFailureRecord(row: FailureRow): FailureRecord {
     timestamp: row.timestamp,
     category: row.category as FailureCategory | null,
     confidence: row.confidence,
+    reasoning: row.reasoning,
     embedding: row.embedding ? (JSON.parse(row.embedding) as number[]) : null,
   };
 }
